@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.18.5] - 2026-11-30
+
 ### Fixed
 
 - OpenCode の Claude Agent プロバイダーが残す Claude Code transcript（`entrypoint: "opencode"`）を索引していた。同じ会話が OpenCode のセッションと Claude Code のセッションとして二重に検索され、`resume` も別のハーネスを案内していた。`entrypoint` が `opencode` の transcript は索引せず、以前の版が索引した重複行は削除する
