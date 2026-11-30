@@ -69,6 +69,10 @@ pub struct ConversationMeta {
     pub leaf_uuid: Option<String>,
     pub custom_title: Option<String>,
     pub first_user_message: Option<String>,
+    /// Claude Code's `entrypoint` field. OpenCode's claude-agent provider runs
+    /// the real Claude Code binary and persists the transcript, so those files
+    /// carry `entrypoint: "opencode"` and must not be indexed a second time.
+    pub entrypoint: Option<String>,
 }
 
 /// Join distinct non-empty models in first-seen order, for `conversations.model`.

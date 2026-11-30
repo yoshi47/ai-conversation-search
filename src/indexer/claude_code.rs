@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -166,6 +166,10 @@ struct JsonlEntry {
     entry_type: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    /// Where this transcript came from. Claude Code sets `cli`/`sdk-*`; OpenCode's
+    /// claude-agent provider sets `opencode`, which makes the file a duplicate of
+    /// the OpenCode session and not a conversation of its own.
+    entrypoint: Option<String>,
     message: Option<serde_json::Value>,
     summary: Option<String>,
     #[serde(rename = "leafUuid")]
@@ -835,6 +839,7 @@ impl ConversationIndexer {
         let mut leaf_uuid_from_jsonl: Option<String> = None;
         let mut custom_title_found: Option<String> = None;
         let mut first_user_message: Option<String> = None;
+        let mut entrypoint: Option<String> = None;
 
         for (line_num, line) in content.lines().enumerate() {
             let line = line.trim();
@@ -857,6 +862,15 @@ impl ConversationIndexer {
                     continue;
                 }
             };
+
+            if entrypoint.is_none() {
+                entrypoint = entry
+                    .entrypoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+            }
 
             // Handle custom-title entries (can appear anywhere in the file)
             if entry.entry_type.as_deref() == Some("custom-title") {
@@ -996,12 +1010,14 @@ impl ConversationIndexer {
             || leaf_uuid_from_jsonl.is_some()
             || custom_title_found.is_some()
             || first_user_message.is_some()
+            || entrypoint.is_some()
         {
             Some(ConversationMeta {
                 summary: summary_from_jsonl,
                 leaf_uuid: leaf_uuid_from_jsonl,
                 custom_title: custom_title_found,
                 first_user_message,
+                entrypoint,
             })
         } else {
             None
@@ -1296,6 +1312,103 @@ impl ConversationIndexer {
         Ok(())
     }
 
+    /// Remove the indexed conversation(s) that came from an OpenCode claude-agent
+    /// transcript.
+    ///
+    /// Older versions indexed the transcript as a separate Claude Code conversation.
+    /// Delete that conversation and its messages. `parsed_session_ids` are the session
+    /// ids present in the file, so messages from a resume/shared-history file are
+    /// cleaned up too. A non-owner session that already has a conversation row is left
+    /// alone: it belongs to a real Claude Code session. The owner is deleted by id when
+    /// its row points at this file or at a path that no longer exists (the transcript
+    /// moved); if it points at another existing file, that row is a real session too.
+    fn remove_indexed_transcript(
+        &self,
+        file_path: &Path,
+        owner_session_id: Option<&str>,
+        parsed_session_ids: &[String],
+        file_mtime: Option<f64>,
+    ) -> Result<(usize, usize)> {
+        let file = file_path.to_string_lossy();
+        let tx = self.conn.unchecked_transaction()?;
+
+        // The session that owns this transcript is the duplicate, even when the
+        // conversation row still names an older path (a moved transcript). Do not
+        // delete it by id when that row points at a different file that still
+        // exists: then the owner is a real Claude Code session, not this skip.
+        let mut sessions: Vec<String> = Vec::new();
+        let mut delete_owner = false;
+        if let Some(owner) = owner_session_id {
+            let owner_path: Option<String> = tx
+                .query_row(
+                    "SELECT conversation_file FROM conversations WHERE session_id = ? AND COALESCE(source, 'claude_code') = 'claude_code'",
+                    [owner],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            delete_owner = match owner_path.as_deref() {
+                None => true, // messages without a conversation row are orphans
+                Some(path) => path == file.as_ref() || !Path::new(path).exists(),
+            };
+            if delete_owner {
+                sessions.push(owner.to_string());
+            }
+        }
+
+        // Also catch rows written for this path. Scope by source: OpenCode stores
+        // its own conversations against `~/.local/share/opencode/opencode.db`, and
+        // a path-only delete must never touch them.
+        let mut stmt = tx.prepare(
+            "SELECT session_id FROM conversations WHERE conversation_file = ? AND COALESCE(source, 'claude_code') = 'claude_code'",
+        )?;
+        for session in stmt.query_map([file.as_ref()], |row| row.get::<_, String>(0))? {
+            let session = session?;
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
+        drop(stmt);
+
+        for session in parsed_session_ids {
+            if sessions.iter().any(|existing| existing == session) {
+                continue;
+            }
+            let has_conversation: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE session_id = ?)",
+                [session],
+                |row| row.get(0),
+            )?;
+            // A session with its own conversation row elsewhere is shared history
+            // (Claude Code resume re-emits parent messages); keep it.
+            if !has_conversation {
+                sessions.push(session.clone());
+            }
+        }
+
+        let mut messages = 0usize;
+        for session in &sessions {
+            messages += tx.execute("DELETE FROM messages WHERE session_id = ?", [session])?;
+        }
+
+        let mut conversations = 0usize;
+        if let Some(owner) = owner_session_id.filter(|_| delete_owner) {
+            conversations += tx.execute(
+                "DELETE FROM conversations WHERE session_id = ? AND COALESCE(source, 'claude_code') = 'claude_code'",
+                [owner],
+            )?;
+        }
+        conversations += tx.execute(
+            "DELETE FROM conversations WHERE conversation_file = ? AND COALESCE(source, 'claude_code') = 'claude_code'",
+            [file.as_ref()],
+        )?;
+
+        // Stamp inside the same transaction: a crash must not leave the delete
+        // committed while the file looks unprocessed.
+        record_sync_state(&tx, file_path, file_mtime)?;
+        tx.commit()?;
+        Ok((messages, conversations))
+    }
+
     /// Internal indexing logic for a single conversation file.
     ///
     /// `file_mtime` is recorded in `claude_code_sync_state` on success (inside
@@ -1306,6 +1419,41 @@ impl ConversationIndexer {
         self.log(&format!("Indexing: {}", file_path.display()));
 
         let (conv_meta, mut messages) = self.parse_conversation_file(file_path)?;
+
+        // OpenCode's claude-agent provider runs the real Claude Code binary and
+        // persists its transcript. Indexing that file would duplicate the OpenCode
+        // session under a second id, so skip it. Delete rows an older version wrote
+        // for this file while we are here; they are the duplicate being removed.
+        if conv_meta
+            .as_ref()
+            .and_then(|meta| meta.entrypoint.as_deref())
+            == Some("opencode")
+        {
+            let owner_session_id = messages
+                .first()
+                .and_then(|message| message.session_id.clone());
+            let parsed_session_ids: Vec<String> = messages
+                .iter()
+                .filter_map(|message| message.session_id.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let (messages_removed, conversations_removed) = self.remove_indexed_transcript(
+                file_path,
+                owner_session_id.as_deref(),
+                &parsed_session_ids,
+                file_mtime,
+            )?;
+            if messages_removed > 0 || conversations_removed > 0 {
+                self.log(&format!(
+                    "  Removed OpenCode claude-agent duplicate: {} conversation(s), {} message(s)",
+                    conversations_removed, messages_removed
+                ));
+            } else {
+                self.log("  Skipping OpenCode claude-agent transcript");
+            }
+            return Ok(());
+        }
 
         // Every skip below stamps sync_state, as the observer skip does: re-running
         // cannot change the outcome until the file changes, and an unstamped file is
@@ -3066,6 +3214,494 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stamped, 1);
+    }
+
+    // ---- OpenCode claude-agent transcript skip tests ----
+
+    /// The fields OpenCode's claude-agent provider leaves on the transport rows.
+    /// `entrypoint` is the marker that separates these from a real Claude Code session.
+    const OPENCODE_JSONL: &[&str] = &[
+        r#"{"uuid":"oc1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","entrypoint":"opencode","type":"user","sessionId":"oc-claude-1","message":{"role":"user","content":"opencodeunique review-companion の修正ってやったっけ？"}}"#,
+        r#"{"uuid":"oc2","parentUuid":"oc1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"opencode","type":"assistant","sessionId":"oc-claude-1","message":{"role":"assistant","content":"opencodeunique まだ実装されていません。"}}"#,
+    ];
+
+    #[test]
+    fn test_parse_captures_opencode_entrypoint() {
+        let (_dir, indexer) = create_test_indexer();
+        let file = write_temp_jsonl(OPENCODE_JSONL);
+
+        let (meta, messages) = indexer.parse_conversation_file(file.path()).unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            meta.and_then(|meta| meta.entrypoint).as_deref(),
+            Some("opencode")
+        );
+    }
+
+    #[test]
+    fn test_indexer_skips_opencode_claude_agent_transcript() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(dir.path(), "opencode", OPENCODE_JSONL);
+
+        indexer.index_conversation(&file).unwrap();
+
+        assert_eq!(count_messages(&indexer), 0);
+        let conversations: i64 = indexer
+            .connection()
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conversations, 0);
+        // Stamped like the other skips, or every run parses the file again.
+        assert_eq!(sync_state_rows(&indexer, &file), 1);
+
+        // Idempotent: the stamped file is skipped before parsing, not re-deleted.
+        indexer.index_conversation(&file).unwrap();
+        assert_eq!(count_messages(&indexer), 0);
+    }
+
+    #[test]
+    fn test_indexer_removes_existing_duplicate_for_opencode_transcript() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(dir.path(), "opencode", OPENCODE_JSONL);
+        let file_string = file.to_string_lossy().to_string();
+
+        // The duplicate an older version wrote.
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc-claude-1', '/proj', ?, 1, 'claude_code')",
+                [&file_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('oc1', 'oc-claude-1', '2025-01-15T10:00:00Z', 'user', '/proj', ?, 'opencodeunique question')",
+                [&file_string],
+            )
+            .unwrap();
+
+        // Control: an unrelated Claude Code conversation must survive.
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('control-session', '/proj', '/tmp/control.jsonl', 1, 'claude_code')",
+                [],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('control-1', 'control-session', '2025-01-15T10:00:00Z', 'user', '/proj', '/tmp/control.jsonl', 'controlunique question')",
+                [],
+            )
+            .unwrap();
+
+        // Control: an OpenCode conversation that happens to use the same path must
+        // survive the source filter.
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc:ses_opencode', '/proj', ?, 1, 'opencode')",
+                [&file_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('oc-msg', 'oc:ses_opencode', '2025-01-15T10:00:00Z', 'user', '/proj', ?, 'opencodesourceunique question')",
+                [&file_string],
+            )
+            .unwrap();
+
+        // Populate the bigram index so the delete trigger has something to remove.
+        crate::schema::drain_bigram_pending(indexer.connection()).unwrap();
+        let deleted_rowid: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT rowid FROM messages WHERE message_uuid = 'oc1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        indexer.index_conversation(&file).unwrap();
+
+        // The duplicate is gone; both controls survive.
+        assert_eq!(count_messages(&indexer), 2);
+        let conversations: i64 = indexer
+            .connection()
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conversations, 2);
+        let duplicate_left: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE session_id = 'oc-claude-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(duplicate_left, 0);
+
+        // The FTS delete trigger must remove the duplicate's postings too; a
+        // control phrase proves the test is not passing because FTS is empty.
+        let fts = |query: &str| -> i64 {
+            indexer
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM message_content_fts WHERE message_content_fts MATCH ?",
+                    [query],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(fts("opencodeunique"), 0);
+        assert_eq!(fts("controlunique"), 1);
+        assert_eq!(fts("opencodesourceunique"), 1);
+
+        let deleted_bigram: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM message_content_bigram_fts WHERE rowid = ?",
+                [deleted_rowid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_bigram, 0);
+
+        // No bigram work may point at a row that no longer exists.
+        let stranded_bigram: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM message_bigram_pending WHERE msg_rowid NOT IN (SELECT rowid FROM messages)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stranded_bigram, 0);
+    }
+
+    #[test]
+    fn test_remove_duplicate_finds_conversation_at_an_older_path() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(dir.path(), "opencode-moved", OPENCODE_JSONL);
+
+        // The row was indexed when the transcript lived under another path.
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc-claude-1', '/old', '/old/opencode.jsonl', 1, 'claude_code')",
+                [],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('oc1', 'oc-claude-1', '2025-01-15T10:00:00Z', 'user', '/old', '/old/opencode.jsonl', 'opencodeunique question')",
+                [],
+            )
+            .unwrap();
+
+        indexer.index_conversation(&file).unwrap();
+
+        assert_eq!(count_messages(&indexer), 0);
+        let conversations: i64 = indexer
+            .connection()
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conversations, 0);
+    }
+
+    /// A resume file can carry messages from the session it resumed. That session
+    /// already has its own conversation row elsewhere; deleting the duplicate must
+    /// not take its messages with it.
+    #[test]
+    fn test_remove_duplicate_keeps_sessions_shared_with_another_conversation() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(
+            dir.path(),
+            "opencode-resume",
+            &[
+                r#"{"uuid":"oc1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","entrypoint":"opencode","type":"user","sessionId":"oc-claude-1","message":{"role":"user","content":"opencodeunique question"}}"#,
+                r#"{"uuid":"shared1","parentUuid":"oc1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"opencode","type":"assistant","sessionId":"shared-session","message":{"role":"assistant","content":"sharedunique answer"}}"#,
+            ],
+        );
+        let file_string = file.to_string_lossy().to_string();
+
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc-claude-1', '/proj', ?, 1, 'claude_code')",
+                [&file_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('shared-session', '/proj', '/tmp/real.jsonl', 1, 'claude_code')",
+                [],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('shared1', 'shared-session', '2025-01-15T10:01:00Z', 'assistant', '/proj', '/tmp/real.jsonl', 'sharedunique answer')",
+                [],
+            )
+            .unwrap();
+
+        indexer.index_conversation(&file).unwrap();
+
+        let shared_conversations: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE session_id = 'shared-session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_conversations, 1);
+        let shared_messages: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = 'shared-session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_messages, 1);
+        // The duplicate itself must still go.
+        let duplicate_conversations: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE session_id = 'oc-claude-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(duplicate_conversations, 0);
+    }
+
+    /// If the owner's conversation row points at another file that still exists,
+    /// that row is a real Claude Code session. Do not delete it by id.
+    #[test]
+    fn test_remove_duplicate_keeps_owner_at_another_existing_file() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(dir.path(), "opencode-skip", OPENCODE_JSONL);
+        let real_file = write_jsonl_in_dir(dir.path(), "real", OPENCODE_JSONL);
+        let real_string = real_file.to_string_lossy().to_string();
+
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc-claude-1', '/proj', ?, 1, 'claude_code')",
+                [&real_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('oc1', 'oc-claude-1', '2025-01-15T10:00:00Z', 'user', '/proj', ?, 'opencodeunique question')",
+                [&real_string],
+            )
+            .unwrap();
+
+        indexer.index_conversation(&file).unwrap();
+
+        let conversations: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM conversations WHERE session_id = 'oc-claude-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(conversations, 1);
+        assert_eq!(count_messages(&indexer), 1);
+    }
+
+    /// Messages from a second session in a resume file have no conversation row of
+    /// their own. They are part of the duplicate and must be removed with it.
+    #[test]
+    fn test_remove_duplicate_deletes_orphan_session_messages() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(
+            dir.path(),
+            "opencode-orphan",
+            &[
+                r#"{"uuid":"oc1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","entrypoint":"opencode","type":"user","sessionId":"oc-claude-1","message":{"role":"user","content":"opencodeunique question"}}"#,
+                r#"{"uuid":"orphan1","parentUuid":"oc1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"opencode","type":"assistant","sessionId":"orphan-session","message":{"role":"assistant","content":"orphanunique answer"}}"#,
+            ],
+        );
+        let file_string = file.to_string_lossy().to_string();
+
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc-claude-1', '/proj', ?, 1, 'claude_code')",
+                [&file_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('orphan1', 'orphan-session', '2025-01-15T10:01:00Z', 'assistant', '/proj', ?, 'orphanunique answer')",
+                [&file_string],
+            )
+            .unwrap();
+
+        indexer.index_conversation(&file).unwrap();
+
+        let orphan_messages: i64 = indexer
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = 'orphan-session'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_messages, 0);
+    }
+
+    #[test]
+    fn test_indexer_indexes_cli_entrypoint() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(
+            dir.path(),
+            "cli",
+            &[
+                r#"{"uuid":"c1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","entrypoint":"cli","type":"user","sessionId":"cli-session","message":{"role":"user","content":"real claude code question"}}"#,
+                r#"{"uuid":"c2","parentUuid":"c1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"cli","type":"assistant","sessionId":"cli-session","message":{"role":"assistant","content":"real claude code answer"}}"#,
+            ],
+        );
+
+        indexer.index_conversation(&file).unwrap();
+
+        assert_eq!(count_messages(&indexer), 2);
+        let conversations: i64 = indexer
+            .connection()
+            .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conversations, 1);
+    }
+
+    #[test]
+    fn test_parse_entrypoint_only_file_sets_meta() {
+        let (_dir, indexer) = create_test_indexer();
+        let file = write_temp_jsonl(&[
+            r#"{"type":"queue-operation","entrypoint":"opencode","sessionId":"oc-only"}"#,
+        ]);
+
+        let (meta, messages) = indexer.parse_conversation_file(file.path()).unwrap();
+
+        assert!(messages.is_empty());
+        assert_eq!(
+            meta.and_then(|meta| meta.entrypoint).as_deref(),
+            Some("opencode")
+        );
+    }
+
+    #[test]
+    fn test_parse_entrypoint_on_later_line_is_captured() {
+        let (_dir, indexer) = create_test_indexer();
+        let file = write_temp_jsonl(&[
+            r#"{"uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","type":"user","sessionId":"later","message":{"role":"user","content":"first line has no entrypoint"}}"#,
+            r#"{"uuid":"u2","parentUuid":"u1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"opencode","type":"assistant","sessionId":"later","message":{"role":"assistant","content":"second line does"}}"#,
+        ]);
+
+        let (meta, messages) = indexer.parse_conversation_file(file.path()).unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            meta.and_then(|meta| meta.entrypoint).as_deref(),
+            Some("opencode")
+        );
+    }
+
+    /// A transcript belongs to the harness that created it. One of the real
+    /// duplicates starts as `sdk-ts` and mentions `opencode` only later; deleting
+    /// that file would remove a real Claude Agent session, so first entrypoint wins.
+    #[test]
+    fn test_first_entrypoint_wins_over_later_opencode() {
+        let (_dir, indexer) = create_test_indexer();
+        let file = write_temp_jsonl(&[
+            r#"{"uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","entrypoint":"sdk-ts","type":"user","sessionId":"mixed","message":{"role":"user","content":"started under sdk-ts"}}"#,
+            r#"{"uuid":"u2","parentUuid":"u1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"opencode","type":"assistant","sessionId":"mixed","message":{"role":"assistant","content":"opencode appears later"}}"#,
+        ]);
+
+        let (meta, messages) = indexer.parse_conversation_file(file.path()).unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            meta.and_then(|meta| meta.entrypoint).as_deref(),
+            Some("sdk-ts")
+        );
+    }
+
+    #[test]
+    fn test_indexer_keeps_mixed_entrypoint_transcript() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(
+            dir.path(),
+            "mixed",
+            &[
+                r#"{"uuid":"u1","parentUuid":null,"isSidechain":false,"timestamp":"2025-01-15T10:00:00Z","entrypoint":"sdk-ts","type":"user","sessionId":"mixed","message":{"role":"user","content":"started under sdk-ts"}}"#,
+                r#"{"uuid":"u2","parentUuid":"u1","isSidechain":false,"timestamp":"2025-01-15T10:01:00Z","entrypoint":"opencode","type":"assistant","sessionId":"mixed","message":{"role":"assistant","content":"opencode appears later"}}"#,
+            ],
+        );
+
+        indexer.index_conversation(&file).unwrap();
+
+        assert_eq!(count_messages(&indexer), 2);
+    }
+
+    /// The real cleanup path: a stamped file is skipped until `--force`. A
+    /// duplicate must not survive a plain run, and must disappear under force.
+    #[test]
+    fn test_force_rechecks_stamped_opencode_transcript() {
+        let (dir, mut indexer) = create_test_indexer();
+        let file = write_jsonl_in_dir(dir.path(), "opencode-stamped", OPENCODE_JSONL);
+        let file_string = file.to_string_lossy().to_string();
+        let mtime = file
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO conversations (session_id, project_path, conversation_file, message_count, source) VALUES ('oc-claude-1', '/proj', ?, 1, 'claude_code')",
+                [&file_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO messages (message_uuid, session_id, timestamp, message_type, project_path, conversation_file, full_content) VALUES ('oc1', 'oc-claude-1', '2025-01-15T10:00:00Z', 'user', '/proj', ?, 'opencodeunique question')",
+                [&file_string],
+            )
+            .unwrap();
+        indexer
+            .connection()
+            .execute(
+                "INSERT INTO claude_code_sync_state (file_path, mtime) VALUES (?, ?)",
+                rusqlite::params![file_string, mtime],
+            )
+            .unwrap();
+
+        // Unchanged and unstamped? It is stamped, so the mtime check returns early.
+        indexer.index_conversation(&file).unwrap();
+        assert_eq!(count_messages(&indexer), 1);
+
+        indexer.set_force(true);
+        indexer.index_conversation(&file).unwrap();
+        assert_eq!(count_messages(&indexer), 0);
     }
 
     fn sync_state_rows(indexer: &ConversationIndexer, file: &Path) -> i64 {

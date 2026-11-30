@@ -319,6 +319,7 @@ in place, both fire and two indexers run at once.
 
 - OpenCode DB path can be overridden with `OPENCODE_HOME` environment variable
 - OpenCode v2 or later is required (the v1 database schema is not supported)
+- Claude Code transcripts written by OpenCode's Claude Agent provider (`entrypoint: "opencode"`) are skipped: the OpenCode session is the single indexed copy
 - All sources are automatically detected and indexed together
 - Results are tagged with source labels: `[CC]` (Claude Code), `[OC]` (OpenCode), `[CX]` (Codex CLI)
 
