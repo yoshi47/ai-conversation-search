@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenCode の Claude Agent プロバイダーが残す Claude Code transcript（`entrypoint: "opencode"`）を索引していた。同じ会話が OpenCode のセッションと Claude Code のセッションとして二重に検索され、`resume` も別のハーネスを案内していた。`entrypoint` が `opencode` の transcript は索引せず、以前の版が索引した重複行は削除する
+  - 既存の重複は `index --all --force` で消える。通常の増分索引は変更のあったファイルだけを見るため、`--force` が要る。同期状態を記録済みのファイルを再評価する経路は `--force` だけ
+  - `entrypoint` は最初の非空値を使う。`sdk-ts` で始まり途中から `opencode` になるファイルは、本物の Claude Agent セッションとして残す（手元の90件のうち1件がこれに当たる）
+  - 削除しても DB ファイルのサイズは減らない。空きページは今後の索引で再利用される
+
 ## [0.18.4] - 2026-11-19
 
 ### Fixed
