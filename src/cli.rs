@@ -3170,6 +3170,24 @@ mod tests {
         assert!(last_background_failures("").is_none());
     }
 
+    /// The OpenCode unreadable-replies warning only helps if `status` reports it: background
+    /// runs, where most indexing happens, send it nowhere but this log.
+    #[test]
+    fn test_last_background_failures_reports_unreadable_opencode_replies() {
+        let read = crate::indexer::opencode::ReadStats {
+            user_rows: 3,
+            ..Default::default()
+        };
+        let warning = crate::indexer::opencode::unreadable_warning(&read).unwrap();
+        let log = format!(
+            "{} 2026-12-10 10:00:00 v0.18.6 (incremental)\n  {}\n",
+            BACKGROUND_LOG_HEADER, warning
+        );
+        let expected = format!("  {}", warning);
+        let (_, failures) = last_background_failures(&log).unwrap();
+        assert_eq!(failures, vec![expected.as_str()]);
+    }
+
     fn unique_stamp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("conv-search-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

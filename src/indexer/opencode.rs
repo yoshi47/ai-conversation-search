@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
@@ -7,6 +8,74 @@ use crate::error::Result;
 
 const DEFAULT_OPENCODE_DB: &str = "~/.local/share/opencode/opencode.db";
 const OC_PREFIX: &str = "oc:";
+
+/// Version of the OpenCode extraction logic, stored in `conversations.extractor_version`.
+/// It starts at 2 because NULL already stands for 1: rows from binaries that predate the
+/// column and read only `content[]`. Bump it when extraction changes, so rows built by the
+/// previous logic are re-indexed. Rows an older binary writes come back as NULL (its INSERT
+/// does not name the column) and are re-indexed the same way.
+const OPENCODE_EXTRACTOR_VERSION: i64 = 2;
+
+/// Fewest assistant messages in one run before `unreadable_warning` judges them, so one short
+/// session (an aborted reply, a few tool-only steps) cannot raise it.
+const UNREADABLE_CHECK_MIN_ROWS: usize = 20;
+
+/// Fewest user messages in one run before a run without any assistant message is suspicious.
+const UNREADABLE_CHECK_MIN_USER_ROWS: usize = 3;
+
+/// Rows one session or run read, counted to notice when OpenCode stores messages somewhere new.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ReadStats {
+    pub(crate) user_rows: usize,
+    pub(crate) assistant_rows: usize,
+    /// Assistant rows that produced no searchable content at all.
+    pub(crate) empty_assistant_rows: usize,
+    /// Assistant rows with reply text, not only tool calls or reasoning.
+    pub(crate) text_assistant_rows: usize,
+}
+
+impl ReadStats {
+    fn of(messages: &[MessageRow]) -> Self {
+        let mut read = Self::default();
+        for (_, role, _, content, _, has_text) in messages {
+            match role.as_str() {
+                "user" => read.user_rows += 1,
+                "assistant" => {
+                    read.assistant_rows += 1;
+                    if content.trim().is_empty() {
+                        read.empty_assistant_rows += 1;
+                    }
+                    if *has_text {
+                        read.text_assistant_rows += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        read
+    }
+
+    fn add(&mut self, other: ReadStats) {
+        self.user_rows += other.user_rows;
+        self.assistant_rows += other.assistant_rows;
+        self.empty_assistant_rows += other.empty_assistant_rows;
+        self.text_assistant_rows += other.text_assistant_rows;
+    }
+}
+
+/// What indexing one session wrote and read.
+#[derive(Debug, Default)]
+struct SessionIndexed {
+    messages: usize,
+    read: ReadStats,
+}
+
+/// What one indexing run did: sessions written, and the rows read across them.
+#[derive(Debug, Default)]
+struct IndexRun {
+    indexed: usize,
+    read: ReadStats,
+}
 
 struct SessionInfo<'a> {
     session_id_raw: &'a str,
@@ -123,7 +192,13 @@ impl OpenCodeIndexer {
             )",
         )?;
 
-        self.do_index(&oc_conn, &search_conn, days_back)
+        let run = self.do_index(&oc_conn, &search_conn, days_back)?;
+        if let Some(warning) = unreadable_warning(&run.read) {
+            // Even under --quiet: a storage change upstream otherwise drops replies without a
+            // trace. Background runs only reach the log, which `status` scans for "failed".
+            eprintln!("  {}", warning);
+        }
+        Ok(run.indexed)
     }
 
     fn get_last_sync_time(conn: &Connection) -> Option<i64> {
@@ -148,7 +223,7 @@ impl OpenCodeIndexer {
         oc_conn: &Connection,
         search_conn: &Connection,
         days_back: Option<i64>,
-    ) -> Result<usize> {
+    ) -> Result<IndexRun> {
         let last_sync = Self::get_last_sync_time(search_conn);
 
         let cutoff_ms: i64 = if let Some(d) = days_back {
@@ -166,7 +241,7 @@ impl OpenCodeIndexer {
 
         if sessions.is_empty() {
             self.log("No new OpenCode sessions to index");
-            return Ok(0);
+            return Ok(IndexRun::default());
         }
 
         self.log(&format!(
@@ -177,6 +252,7 @@ impl OpenCodeIndexer {
         let mut max_time_updated = cutoff_ms;
         let mut min_failed_time_updated: Option<i64> = None;
         let mut indexed_count: usize = 0;
+        let mut read = ReadStats::default();
 
         for (id, title, directory, time_created, time_updated, worktree) in &sessions {
             let info = SessionInfo {
@@ -191,14 +267,15 @@ impl OpenCodeIndexer {
             // its own transaction: a failure must roll back the delete, not commit it.
             let tx = search_conn.unchecked_transaction()?;
             let outcome = match self.index_session(oc_conn, &tx, &info) {
-                Ok(count) => tx.commit().map(|()| count).map_err(Into::into),
+                Ok(indexed) => tx.commit().map(|()| indexed).map_err(Into::into),
                 Err(e) => Err(e),
             };
             match outcome {
-                Ok(count) => {
-                    if count > 0 {
+                Ok(indexed) => {
+                    if indexed.messages > 0 {
                         indexed_count += 1;
                     }
+                    read.add(indexed.read);
                     max_time_updated = max_time_updated.max(*time_updated);
                 }
                 Err(e) => {
@@ -221,7 +298,10 @@ impl OpenCodeIndexer {
         }
 
         self.log(&format!("Indexed {} OpenCode sessions", indexed_count));
-        Ok(indexed_count)
+        Ok(IndexRun {
+            indexed: indexed_count,
+            read,
+        })
     }
 
     fn index_session(
@@ -229,7 +309,7 @@ impl OpenCodeIndexer {
         oc_conn: &Connection,
         search_conn: &Connection,
         info: &SessionInfo<'_>,
-    ) -> Result<usize> {
+    ) -> Result<SessionIndexed> {
         let session_id = format!("{}{}", OC_PREFIX, info.session_id_raw);
         let work_dir = info.worktree.or(info.directory).unwrap_or("");
 
@@ -242,21 +322,24 @@ impl OpenCodeIndexer {
             |row| row.get::<_, String>(0),
         ) {
             if existing_last == session_updated_iso {
-                // Up to date, but rows indexed before model tracking have NULL
-                // models. Re-index those instead of skipping, so one pass
-                // backfills them without a full database rebuild.
-                let stored_model: Option<String> = search_conn
+                // Up to date, but rows indexed before model tracking have NULL models, and
+                // rows built by an older extractor (or written by an older binary, whose
+                // INSERT leaves extractor_version NULL) miss content this one reads.
+                // Re-index those instead of skipping, so one pass backfills them without a
+                // full database rebuild.
+                let (stored_model, stored_version): (Option<String>, Option<i64>) = search_conn
                     .query_row(
-                        "SELECT model FROM conversations WHERE session_id = ?",
+                        "SELECT model, extractor_version FROM conversations WHERE session_id = ?",
                         [&session_id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .unwrap_or(None);
+                    .unwrap_or((None, None));
                 if stored_model
                     .as_deref()
                     .is_some_and(|m| !m.trim().is_empty())
+                    && stored_version.is_some_and(|v| v >= OPENCODE_EXTRACTOR_VERSION)
                 {
-                    return Ok(0);
+                    return Ok(SessionIndexed::default());
                 }
             }
             // Delete existing for re-index
@@ -267,7 +350,7 @@ impl OpenCodeIndexer {
         if skipped > 0 {
             // Even under --quiet: an upstream schema change would otherwise just index nothing.
             eprintln!(
-                "  Skipped {} unreadable message(s) in OpenCode session {}",
+                "  Skipped {} unreadable message or part row(s) in OpenCode session {}",
                 skipped, info.session_id_raw
             );
         }
@@ -275,16 +358,17 @@ impl OpenCodeIndexer {
         let session_model = super::distinct_model_list(
             &messages
                 .iter()
-                .map(|(_, _, _, _, model)| model.clone())
+                .map(|(_, _, _, _, model, _)| model.clone())
                 .collect::<Vec<_>>(),
         );
+        let read = ReadStats::of(&messages);
 
         let mut msg_count: usize = 0;
         let mut first_timestamp: Option<String> = None;
         let mut root_message_uuid: Option<String> = None;
         let mut leaf_message_uuid: Option<String> = None;
 
-        for (msg_id, role, msg_time_created, content, model) in &messages {
+        for (msg_id, role, msg_time_created, content, model, _) in &messages {
             if content.trim().is_empty() {
                 continue;
             }
@@ -327,7 +411,7 @@ impl OpenCodeIndexer {
                 "DELETE FROM conversations WHERE session_id = ?",
                 [&session_id],
             )?;
-            return Ok(0);
+            return Ok(SessionIndexed { messages: 0, read });
         }
 
         let repo_root = if !work_dir.is_empty() {
@@ -345,7 +429,7 @@ impl OpenCodeIndexer {
         let session_created_iso = Self::epoch_ms_to_iso(info.time_created);
 
         search_conn.execute(
-            "INSERT OR REPLACE INTO conversations (session_id, project_path, repo_root, conversation_file, root_message_uuid, leaf_message_uuid, conversation_summary, first_message_at, last_message_at, message_count, source, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'opencode', ?)",
+            "INSERT OR REPLACE INTO conversations (session_id, project_path, repo_root, conversation_file, root_message_uuid, leaf_message_uuid, conversation_summary, first_message_at, last_message_at, message_count, source, model, extractor_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'opencode', ?, ?)",
             rusqlite::params![
                 session_id,
                 work_dir,
@@ -358,6 +442,7 @@ impl OpenCodeIndexer {
                 session_updated_iso,
                 msg_count as i64,
                 session_model,
+                OPENCODE_EXTRACTOR_VERSION,
             ],
         )?;
 
@@ -365,8 +450,52 @@ impl OpenCodeIndexer {
             "  Indexed session: {} ({} messages)",
             display_title, msg_count
         ));
-        Ok(msg_count)
+        Ok(SessionIndexed {
+            messages: msg_count,
+            read,
+        })
     }
+}
+
+/// A warning when a run read so little of the replies that OpenCode has likely moved them
+/// again, or None. Each rule needs enough rows that ordinary sessions (aborted replies,
+/// tool-only steps) never trip it. Worded with "failed" so `status` reports it.
+pub(crate) fn unreadable_warning(read: &ReadStats) -> Option<String> {
+    let enough_replies = read.assistant_rows >= UNREADABLE_CHECK_MIN_ROWS;
+    let suspicious = (enough_replies && read.empty_assistant_rows * 2 > read.assistant_rows)
+        || (enough_replies && read.text_assistant_rows == 0)
+        || (read.user_rows >= UNREADABLE_CHECK_MIN_USER_ROWS && read.assistant_rows == 0);
+    suspicious.then(|| {
+        format!(
+            "Warning: failed to read most OpenCode replies ({} of {} assistant messages empty, \
+             {} with text, {} user messages); the OpenCode storage format may have changed",
+            read.empty_assistant_rows,
+            read.assistant_rows,
+            read.text_assistant_rows,
+            read.user_rows
+        )
+    })
+}
+
+/// Whether any part carries reply text, as opposed to only tool calls or reasoning.
+fn has_text_part(parts: &[serde_json::Value]) -> bool {
+    parts.iter().any(|part| {
+        part.get("type").and_then(|t| t.as_str()) == Some("text")
+            && part
+                .get("text")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| !t.trim().is_empty())
+    })
+}
+
+/// Whether this OpenCode DB stores message parts in their own table.
+fn has_session_part(conn: &Connection) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_part'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(n > 0)
 }
 
 /// (id, title, directory, time_created, time_updated, worktree)
@@ -383,18 +512,28 @@ type SessionRow = (
 fn fetch_sessions(conn: &Connection, cutoff_ms: i64) -> Result<(Vec<SessionRow>, usize)> {
     // session_v2.time_updated is not bumped on every appended message, so using it
     // alone as the sync cursor would miss sessions that grew after the last run.
-    let mut stmt = conn.prepare(
+    // A part can also change after its message row while a reply streams in; without
+    // its time, index_session would judge the session up to date and keep the cut-off
+    // reply until the finished reply updates the message row.
+    // Each term is COALESCEd: SQLite's multi-argument MAX is NULL if any argument is, which
+    // would drop every session without parts from the WHERE below.
+    let part_time = if has_session_part(conn)? {
+        ", COALESCE((SELECT MAX(sp.time_updated) FROM session_part sp WHERE sp.session_id = s.id), 0)"
+    } else {
+        ""
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, title, directory, time_created, time_updated, worktree FROM (
              SELECT s.id, s.title, s.directory, s.time_created,
                     MAX(s.time_updated, COALESCE(
                         (SELECT MAX(m.time_updated) FROM session_message m WHERE m.session_id = s.id),
-                        0)) AS time_updated,
+                        0){part_time}) AS time_updated,
                     p.worktree
              FROM session_v2 s
              JOIN project p ON s.project_id = p.id)
          WHERE time_updated > ?
-         ORDER BY time_updated DESC",
-    )?;
+         ORDER BY time_updated DESC"
+    ))?;
     let mut rows = Vec::new();
     let mut skipped = 0;
     for row in stmt.query_map([cutoff_ms], |row| {
@@ -415,8 +554,9 @@ fn fetch_sessions(conn: &Connection, cutoff_ms: i64) -> Result<(Vec<SessionRow>,
     Ok((rows, skipped))
 }
 
-/// (message id, role, time_created, content, model) for user/assistant messages, in order.
-type MessageRow = (String, String, i64, String, Option<String>);
+/// (message id, role, time_created, content, model, has_text) for user/assistant messages, in
+/// order. `has_text` is whether the row carried readable text, not only tool calls.
+type MessageRow = (String, String, i64, String, Option<String>, bool);
 
 /// Extract `provider/id` from an OpenCode assistant message envelope.
 ///
@@ -443,15 +583,48 @@ fn extract_model(data: &serde_json::Value, role: &str) -> Option<String> {
     }
 }
 
+/// Assistant parts that newer OpenCode stores outside the message envelope, keyed by message
+/// id in `ordinal` order, plus the number of rows that could not be read. Empty when the DB
+/// predates the `session_part` table.
+fn fetch_parts(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<(HashMap<String, Vec<serde_json::Value>>, usize)> {
+    let mut parts: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    let mut skipped = 0;
+    if !has_session_part(conn)? {
+        return Ok((parts, skipped));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT message_id, data FROM session_part
+         WHERE session_id = ?
+         ORDER BY message_id, ordinal",
+    )?;
+    for row in stmt.query_map([session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let Ok((message_id, data)) = row else {
+            skipped += 1;
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<serde_json::Value>(&data) else {
+            skipped += 1;
+            continue;
+        };
+        parts.entry(message_id).or_default().push(data);
+    }
+    Ok((parts, skipped))
+}
+
 /// Messages of `session_id`, plus the number of rows or JSON envelopes that could not be read.
 fn fetch_messages(conn: &Connection, session_id: &str) -> Result<(Vec<MessageRow>, usize)> {
+    let (parts_by_message, mut skipped) = fetch_parts(conn, session_id)?;
     let mut stmt = conn.prepare(
         "SELECT id, type, time_created, data FROM session_message
          WHERE session_id = ? AND type IN ('user', 'assistant')
          ORDER BY seq ASC",
     )?;
     let mut rows = Vec::new();
-    let mut skipped = 0;
     for row in stmt.query_map([session_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -468,22 +641,34 @@ fn fetch_messages(conn: &Connection, session_id: &str) -> Result<(Vec<MessageRow
             skipped += 1;
             continue;
         };
-        // Parts are embedded in the message: user text is `text`, assistant parts are `content[]`.
-        let content = if role == "user" {
-            data.get("text")
+        // User text is the envelope's `text`. Assistant parts are embedded in `content[]` by
+        // older OpenCode and stored in `session_part` (with `content[]` left empty) by newer.
+        let (content, has_text) = if role == "user" {
+            let text = data
+                .get("text")
                 .and_then(|t| t.as_str())
                 .unwrap_or_default()
-                .to_string()
+                .to_string();
+            let has_text = !text.trim().is_empty();
+            (text, has_text)
         } else {
-            let parts = data
+            let embedded = data
                 .get("content")
                 .and_then(|c| c.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            OpenCodeIndexer::build_message_content(parts)
+            let parts = if embedded.is_empty() {
+                parts_by_message.get(&id).map(Vec::as_slice).unwrap_or(&[])
+            } else {
+                embedded
+            };
+            (
+                OpenCodeIndexer::build_message_content(parts),
+                has_text_part(parts),
+            )
         };
         let model = extract_model(&data, &role);
-        rows.push((id, role, time_created, content, model));
+        rows.push((id, role, time_created, content, model, has_text));
     }
     Ok((rows, skipped))
 }
@@ -574,13 +759,21 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("m1".into(), "user".into(), 110, "question".into(), None),
+                (
+                    "m1".into(),
+                    "user".into(),
+                    110,
+                    "question".into(),
+                    None,
+                    true
+                ),
                 (
                     "m3".into(),
                     "assistant".into(),
                     150,
                     "answer\n[Tool: shell]\nls".into(),
                     None,
+                    true,
                 ),
             ]
         );
@@ -676,7 +869,7 @@ mod tests {
         .unwrap();
         let search = search_db();
         let indexer = test_indexer();
-        assert_eq!(indexer.do_index(&oc, &search, None).unwrap(), 2);
+        assert_eq!(indexer.do_index(&oc, &search, None).unwrap().indexed, 2);
 
         // Both sessions grow; s2 (older) fails while s1 (newer) succeeds.
         oc.execute_batch(
@@ -802,6 +995,283 @@ mod tests {
         let (rows, skipped) = fetch_sessions(&oc, 0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(skipped, 1);
+    }
+
+    const PART_TABLE: &str = "CREATE TABLE session_part (message_id TEXT NOT NULL,
+        session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+        time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY (message_id, ordinal));";
+
+    /// `oc_db` with s1's assistant reply stored the way newer OpenCode does: an empty
+    /// `content[]` in the envelope and the parts in `session_part`, inserted out of order.
+    fn oc_db_with_parts() -> Connection {
+        let conn = oc_db();
+        conn.execute_batch(PART_TABLE).unwrap();
+        conn.execute_batch(
+            r#"UPDATE session_message
+                 SET data = '{"model":{"id":"m","providerID":"p"},"content":[]}' WHERE id = 'm3';
+               INSERT INTO session_part VALUES
+                 ('m3', 's1', 2, 'tool', 'c1', 150, 900,
+                  '{"type":"tool","id":"c1","name":"shell","state":{"input":{"command":"ls"}}}'),
+                 ('m3', 's1', 0, 'reasoning', NULL, 150, 900, '{"type":"reasoning","text":"hidden"}'),
+                 ('m3', 's1', 1, 'text', NULL, 150, 900, '{"type":"text","text":"answer"}');"#,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn contents_of(rows: &[MessageRow]) -> Vec<(&str, &str)> {
+        rows.iter()
+            .map(|(id, _, _, content, _, _)| (id.as_str(), content.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn test_fetch_messages_reads_parts_when_content_is_empty() {
+        let (rows, skipped) = fetch_messages(&oc_db_with_parts(), "s1").unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            contents_of(&rows),
+            vec![("m1", "question"), ("m3", "answer\n[Tool: shell]\nls")]
+        );
+        assert_eq!(rows[1].4.as_deref(), Some("p/m"));
+    }
+
+    #[test]
+    fn test_fetch_messages_prefers_embedded_content() {
+        let oc = oc_db_with_parts();
+        oc.execute_batch(
+            r#"INSERT INTO session_message VALUES
+                 ('m5', 's1', 'assistant', 5, 170, 170,
+                  '{"content":[{"type":"text","text":"embedded"}]}');
+               INSERT INTO session_part VALUES
+                 ('m5', 's1', 0, 'text', NULL, 170, 170, '{"type":"text","text":"stray"}');"#,
+        )
+        .unwrap();
+        let (rows, _) = fetch_messages(&oc, "s1").unwrap();
+        assert_eq!(contents_of(&rows).last(), Some(&("m5", "embedded")));
+    }
+
+    #[test]
+    fn test_fetch_messages_counts_unreadable_parts() {
+        let oc = oc_db_with_parts();
+        oc.execute(
+            "INSERT INTO session_part VALUES ('m3', 's1', 3, 'text', NULL, 150, 900, 'not json')",
+            [],
+        )
+        .unwrap();
+        let (rows, skipped) = fetch_messages(&oc, "s1").unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(rows[1].3, "answer\n[Tool: shell]\nls");
+    }
+
+    #[test]
+    fn test_fetch_sessions_uses_latest_part_time() {
+        let oc = oc_db_with_parts();
+        oc.execute(
+            "UPDATE session_part SET time_updated = 1200 WHERE message_id = 'm3' AND ordinal = 2",
+            [],
+        )
+        .unwrap();
+        let (rows, _) = fetch_sessions(&oc, 0).unwrap();
+        assert_eq!(rows[0].4, 1200);
+    }
+
+    #[test]
+    fn test_fetch_sessions_keeps_sessions_without_parts() {
+        let oc = oc_db_with_parts();
+        oc.execute_batch(
+            r#"INSERT INTO session_v2 VALUES ('s2', 'p1', 'T2', '/repo', 100, 300);
+               INSERT INTO session_message VALUES
+                 ('n1', 's2', 'user', 1, 110, 300, '{"text":"no parts"}');"#,
+        )
+        .unwrap();
+        let (rows, _) = fetch_sessions(&oc, 0).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(ids, vec!["s1", "s2"]);
+
+        let empty_parts = oc_db();
+        empty_parts.execute_batch(PART_TABLE).unwrap();
+        assert_eq!(fetch_sessions(&empty_parts, 0).unwrap().0.len(), 1);
+    }
+
+    /// s1 indexed in full, inside the 9999-day window that `index --all` passes.
+    fn indexed_session_with_parts() -> (Connection, Connection, OpenCodeIndexer) {
+        let oc = oc_db_with_parts();
+        oc.execute(
+            "UPDATE session_message SET time_updated = ? WHERE id = 'm3'",
+            [chrono::Utc::now().timestamp_millis()],
+        )
+        .unwrap();
+        let search = search_db();
+        let indexer = test_indexer();
+        indexer.do_index(&oc, &search, Some(9999)).unwrap();
+        (oc, search, indexer)
+    }
+
+    /// Leaves s1 the way other extraction logic would: the reply missing from the index,
+    /// `version` in extractor_version, and time and model still saying "up to date".
+    fn forget_reply(search: &Connection, version: Option<i64>) {
+        search
+            .execute(
+                "DELETE FROM messages WHERE session_id = 'oc:s1' AND message_type = 'assistant'",
+                [],
+            )
+            .unwrap();
+        search
+            .execute(
+                "UPDATE conversations SET extractor_version = ? WHERE session_id = 'oc:s1'",
+                [version],
+            )
+            .unwrap();
+    }
+
+    fn stored_extractor_version(search: &Connection) -> Option<i64> {
+        search
+            .query_row(
+                "SELECT extractor_version FROM conversations WHERE session_id = 'oc:s1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A row written by an older binary (NULL) or by older extraction logic must be
+    /// re-indexed, so the reply it lacks becomes searchable.
+    #[test]
+    fn test_full_pass_reindexes_rows_from_an_older_extractor() {
+        for stored in [None, Some(OPENCODE_EXTRACTOR_VERSION - 1)] {
+            let (oc, search, indexer) = indexed_session_with_parts();
+            forget_reply(&search, stored);
+
+            let run = indexer.do_index(&oc, &search, Some(9999)).unwrap();
+
+            assert_eq!(run.indexed, 1, "stored version {:?}", stored);
+            assert_eq!(
+                contents(&search, "oc:s1"),
+                vec![
+                    "question".to_string(),
+                    "answer\n[Tool: shell]\nls".to_string()
+                ],
+                "stored version {:?}",
+                stored
+            );
+            assert_eq!(
+                stored_extractor_version(&search),
+                Some(OPENCODE_EXTRACTOR_VERSION)
+            );
+        }
+    }
+
+    /// Rows from this extraction logic, or a newer one an upgraded binary wrote, are up to
+    /// date: an older binary must not rewrite them with what it can read.
+    #[test]
+    fn test_full_pass_skips_rows_from_the_current_or_a_newer_extractor() {
+        for stored in [
+            Some(OPENCODE_EXTRACTOR_VERSION),
+            Some(OPENCODE_EXTRACTOR_VERSION + 1),
+        ] {
+            let (oc, search, indexer) = indexed_session_with_parts();
+            forget_reply(&search, stored);
+
+            let run = indexer.do_index(&oc, &search, Some(9999)).unwrap();
+
+            assert_eq!(run.indexed, 0, "stored version {:?}", stored);
+            assert_eq!(contents(&search, "oc:s1"), vec!["question".to_string()]);
+            assert_eq!(stored_extractor_version(&search), stored);
+        }
+    }
+
+    /// Rows indexed before model tracking have a NULL model and are re-indexed even at the
+    /// current extractor version.
+    #[test]
+    fn test_full_pass_reindexes_rows_without_a_model() {
+        let (oc, search, indexer) = indexed_session_with_parts();
+        forget_reply(&search, Some(OPENCODE_EXTRACTOR_VERSION));
+        search
+            .execute(
+                "UPDATE conversations SET model = NULL WHERE session_id = 'oc:s1'",
+                [],
+            )
+            .unwrap();
+
+        let run = indexer.do_index(&oc, &search, Some(9999)).unwrap();
+
+        assert_eq!(run.indexed, 1);
+        assert!(contents(&search, "oc:s1").contains(&"answer\n[Tool: shell]\nls".to_string()));
+    }
+
+    /// Replies stored where this indexer does not look add up across a run to the warning,
+    /// including from a session left with nothing to index; the same replies read from parts
+    /// do not.
+    #[test]
+    fn test_run_counts_replies_it_could_not_read() {
+        let unread = oc_db();
+        let parts = oc_db_with_parts();
+        for oc in [&unread, &parts] {
+            oc.execute(
+                "INSERT INTO session_v2 VALUES ('s2', 'p1', 'T2', '/repo', 100, 300)",
+                [],
+            )
+            .unwrap();
+        }
+        for i in 0..UNREADABLE_CHECK_MIN_ROWS {
+            let id = format!("r{}", i);
+            for oc in [&unread, &parts] {
+                oc.execute(
+                    "INSERT INTO session_message VALUES (?, 's2', 'assistant', ?, 170, 300, '{\"content\":[]}')",
+                    rusqlite::params![id, i as i64],
+                )
+                .unwrap();
+            }
+            parts
+                .execute(
+                    "INSERT INTO session_part VALUES (?, 's2', 0, 'text', NULL, 170, 300, '{\"type\":\"text\",\"text\":\"reply\"}')",
+                    [&id],
+                )
+                .unwrap();
+        }
+
+        let run = test_indexer()
+            .do_index(&unread, &search_db(), None)
+            .unwrap();
+        assert!(unreadable_warning(&run.read).is_some(), "{:?}", run.read);
+
+        let run = test_indexer().do_index(&parts, &search_db(), None).unwrap();
+        assert!(unreadable_warning(&run.read).is_none(), "{:?}", run.read);
+    }
+
+    fn read_stats(user: usize, assistant: usize, empty: usize, text: usize) -> ReadStats {
+        ReadStats {
+            user_rows: user,
+            assistant_rows: assistant,
+            empty_assistant_rows: empty,
+            text_assistant_rows: text,
+        }
+    }
+
+    #[test]
+    fn test_unreadable_warning_rules() {
+        let warns = |read: ReadStats| unreadable_warning(&read).is_some();
+        // A normal run: a few aborted or reasoning-only replies, many tool-only steps.
+        assert!(!warns(read_stats(5_000, 19_838, 34, 6_000)));
+        // Every reply empty, as when OpenCode moved parts out of `content[]`.
+        assert!(warns(read_stats(1_400, 19_922, 19_922, 0)));
+        // Most replies empty.
+        assert!(warns(read_stats(0, 20, 11, 9)));
+        assert!(!warns(read_stats(0, 20, 10, 10)));
+        // Text gone while tool calls still read.
+        assert!(warns(read_stats(100, 400, 30, 0)));
+        // Assistant rows gone entirely.
+        assert!(warns(read_stats(UNREADABLE_CHECK_MIN_USER_ROWS, 0, 0, 0)));
+        // Too few rows to judge: one short session.
+        assert!(!warns(read_stats(
+            UNREADABLE_CHECK_MIN_USER_ROWS - 1,
+            0,
+            0,
+            0
+        )));
+        assert!(!warns(read_stats(1, UNREADABLE_CHECK_MIN_ROWS - 1, 19, 0)));
     }
 
     fn write_oc_db(path: &std::path::Path) {
