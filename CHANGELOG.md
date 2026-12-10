@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.18.6] - 2026-12-10
+
 ### Fixed
 
 - 2026 年 11 月下旬以降の OpenCode の会話で、アシスタントの発言（本文とツール呼び出し）が索引に入らず、検索できなかった。OpenCode が発言の中身を、メッセージ本体の `content[]` ではなく `session_part` テーブルに保存するようになったため。`content[]` が空のときは `session_part` から読むようにした
