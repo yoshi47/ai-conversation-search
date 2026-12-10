@@ -155,6 +155,11 @@ const MIGRATIONS: &[(i64, &str, MigrationKind)] = &[
         "clear codex sync state to re-index paginated user messages",
         MigrationKind::Custom,
     ),
+    (
+        18,
+        "add extractor_version column to conversations",
+        MigrationKind::Sql("ALTER TABLE conversations ADD COLUMN extractor_version INTEGER"),
+    ),
 ];
 
 /// Initialize the database schema and run migrations.
@@ -1412,6 +1417,7 @@ mod tests {
         assert!(column_exists(&conn, "messages", "is_meta_conversation"));
         assert!(column_exists(&conn, "conversations", "repo_root"));
         assert!(column_exists(&conn, "conversations", "source"));
+        assert!(column_exists(&conn, "conversations", "extractor_version"));
         assert!(table_exists(&conn, "repo_root_cache").unwrap());
         assert!(table_exists(&conn, "claude_code_sync_state").unwrap());
         assert!(index_exists(&conn, "idx_conv_repo_root"));

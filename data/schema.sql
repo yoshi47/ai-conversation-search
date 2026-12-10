@@ -131,6 +131,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     source TEXT DEFAULT 'claude_code',
     -- Distinct models seen in this session, comma-separated in first-seen order
     model TEXT,
+    -- Extraction logic that built this row (OpenCode only). NULL means a binary that
+    -- predates the column wrote it, so the OpenCode indexer re-indexes the session.
+    extractor_version INTEGER,
     indexed_at TEXT DEFAULT CURRENT_TIMESTAMP,
 
     FOREIGN KEY (root_message_uuid) REFERENCES messages(message_uuid)
