@@ -2,7 +2,7 @@
   "skills": [
     {
       "name": "conversation-search",
-      "version": "0.18.5",
+      "version": "0.18.6",
       "files": ["conversation-search.md", "REFERENCE.md"]
     }
   ]
